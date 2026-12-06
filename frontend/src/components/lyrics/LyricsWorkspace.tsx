@@ -5,7 +5,7 @@ import { Input } from '@/components/ui/input'
 import { NativeSelect } from '@/components/ui/native-select'
 import { useModalDialog } from '@/lib/dialog'
 import { useHistory } from '@/lib/useHistory'
-import { activeLineAt, cueKey, cuesOf, formatDisplayTime, parseLrc, setLineText, setLineTime, shiftCues } from '@/lib/lrc'
+import { activeLineAt, cueKey, cuesOf, formatDisplayTime, insertLine, isGap, parseLrc, remapCueKey, removeCues, setCueEnd, setCueStart, setLineText, setLineTime, shiftCues } from '@/lib/lrc'
 import LyricsTimeline, { MAX_ZOOM, MIN_ZOOM, type TimelineCue } from '@/components/lyrics/LyricsTimeline'
 
 interface Preview {
@@ -54,6 +54,8 @@ export default function LyricsWorkspace({ path, title, artist, initialLyrics, on
     const [cursor, setCursor] = useState<string | null | undefined>(undefined)
     const [message, setMessage] = useState<string | null>(null)
     const [confirmDiscard, setConfirmDiscard] = useState(false)
+    // 插入新的一句後，把焦點移到它的文字欄位
+    const [focusLine, setFocusLine] = useState<number | null>(null)
 
     const parsed = useMemo(() => parseLrc(lyrics), [lyrics])
     const cues: TimelineCue[] = useMemo(() => {
@@ -115,6 +117,46 @@ export default function LyricsWorkspace({ path, title, artist, initialLyrics, on
             list.scrollTo({ top: top - list.clientHeight / 3, behavior: 'smooth' })
         }
     }, [active, playing])
+
+    useEffect(() => {
+        if (focusLine === null) return
+        const input = listRef.current?.querySelector<HTMLInputElement>(`[data-line="${focusLine}"] input[data-lyric]`)
+        input?.focus()
+        input?.select()
+        setFocusLine(null)
+    }, [focusLine])
+
+    // 插入／刪除行之後行號會變，選取與打點位置跟著對應
+    const remapKeys = (change: { inserted?: number; removed?: number[] }) => {
+        setSelected(prev => new Set([...prev].flatMap(k => remapCueKey(k, change) ?? [])))
+        setCursor(c => (typeof c === 'string' ? remapCueKey(c, change) ?? undefined : c))
+    }
+
+    const insertAt = (ms: number) => {
+        const { text, index } = insertLine(lyrics, ms, '新的一句')
+        history.set(text)
+        remapKeys({ inserted: index })
+        setSelected(new Set([cueKey(index, 0)]))
+        setFocusLine(index)
+    }
+
+    const deleteSelected = () => {
+        if (selected.size === 0) return
+        const { text, removedRows } = removeCues(lyrics, selected)
+        history.set(text)
+        setCursor(c => (typeof c !== 'string' ? c : selected.has(c) ? undefined : remapCueKey(c, { removed: removedRows }) ?? undefined))
+        setSelected(new Set())
+    }
+
+    const resize = (key: string, edge: 'start' | 'end', ms: number) => {
+        if (edge === 'start') {
+            history.set(setCueStart(lyrics, key, ms))
+            return
+        }
+        const { text, inserted } = setCueEnd(lyrics, key, ms)
+        history.set(text)
+        if (inserted !== undefined) remapKeys({ inserted })
+    }
 
     const seekTo = (ms: number) => {
         const audio = audioRef.current
@@ -194,6 +236,9 @@ export default function LyricsWorkspace({ path, title, artist, initialLyrics, on
                 case '[': seekCue(-1); return true
                 case ']': seekCue(1); return true
                 case 'Escape': setSelected(new Set()); return true
+                case 'i': if (mod) return false; insertAt(positionMs + parsed.offset); return true
+                case 'Delete':
+                case 'Backspace': deleteSelected(); return true
                 case 'a': if (mod) { setSelected(new Set(allKeys)); return true } return false
                 default: return false
             }
@@ -251,6 +296,10 @@ export default function LyricsWorkspace({ path, title, artist, initialLyrics, on
                             </label>
                             <span className="text-gray-500">已選 {selected.size} 個時間</span>
                             {message && <span role="alert" className="text-red-600">{message}</span>}
+                            <div className="ml-auto flex items-center gap-2">
+                                <Button variant="outline" size="sm" onClick={() => insertAt(positionMs + parsed.offset)} title="在播放頭的位置插入一句（I）">插入一句</Button>
+                                <Button variant="outline" size="sm" onClick={deleteSelected} disabled={selected.size === 0} title="刪除選取的時間（Delete）">刪除</Button>
+                            </div>
                         </div>
                         {parsed.lines.length === 0 ? (
                             <p className="p-4 text-sm text-gray-500">沒有偵測到 LRC 時間碼（例如 [00:12.34]）。請先在一般編輯貼上帶時間碼的歌詞。</p>
@@ -290,7 +339,9 @@ export default function LyricsWorkspace({ path, title, artist, initialLyrics, on
                                                 })}
                                             </div>
                                             <input
+                                                data-lyric
                                                 value={line.text}
+                                                placeholder="（空白：上一句在這裡結束）"
                                                 onChange={e => history.set(setLineText(lyrics, line.index, e.target.value), `text:${line.index}`)}
                                                 aria-label={`第 ${line.index + 1} 行歌詞`}
                                                 className={`min-w-0 flex-1 rounded bg-transparent px-1.5 py-1 text-sm focus:outline-none focus:ring-2 focus:ring-blue-500 ${line.index === active ? 'font-medium' : ''}`}
@@ -312,8 +363,10 @@ export default function LyricsWorkspace({ path, title, artist, initialLyrics, on
                             <dt><kbd>Enter</kbd></dt><dd>打點：把目前時間寫進下一個時間戳</dd>
                             <dt><kbd>← →</kbd></dt><dd>選取的時間提前／延後一個步進（按住 Shift 為 10 倍）</dd>
                             <dt><kbd>[ ]</kbd></dt><dd>跳到上一句／下一句</dd>
+                            <dt><kbd>I</kbd></dt><dd>在播放頭插入一句（時間軸空白處按兩下也可以）</dd>
+                            <dt><kbd>Delete</kbd></dt><dd>刪除選取的時間</dd>
                             <dt><kbd>⌘Z</kbd></dt><dd>復原（⌘⇧Z 重做）</dd>
-                            <dt>時間軸</dt><dd>拖曳區塊移動、Shift／⌘ 點選多選、空白處拖曳框選、Ctrl／⌘＋滾輪縮放</dd>
+                            <dt>時間軸</dt><dd>拖曳區塊移動、拉左右邊緣改開始／結束、Shift／⌘ 點選多選、空白處拖曳框選、Ctrl／⌘＋滾輪縮放</dd>
                         </dl>
                     </section>
                 </div>
@@ -374,7 +427,7 @@ export default function LyricsWorkspace({ path, title, artist, initialLyrics, on
                     </Button>
                     <span id={`${id}-target`} className="min-w-0 truncate text-gray-600">
                         {target
-                            ? <>下一個：<span className="font-mono text-blue-600">{formatDisplayTime(target.time)}</span> {target.text}</>
+                            ? <>下一個：<span className="font-mono text-blue-600">{formatDisplayTime(target.time)}</span> {isGap(target.text) ? '（空白）' : target.text}</>
                             : '已經打到最後一句'}
                     </span>
                 </div>
@@ -407,6 +460,8 @@ export default function LyricsWorkspace({ path, title, artist, initialLyrics, on
                         onSeek={seekTo}
                         onSelect={select}
                         onMove={delta => shiftSelected(delta, null)}
+                        onResize={resize}
+                        onInsert={insertAt}
                     />
                     {!preview && (
                         <div className="absolute inset-0 flex items-center justify-center gap-3 bg-white/80 text-sm text-gray-600">

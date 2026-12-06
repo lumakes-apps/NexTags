@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { activeLineAt, cuesOf, parseLrc, setLineText, setLineTime, shiftCues } from '../src/lib/lrc'
+import { activeLineAt, cuesOf, insertLine, parseLrc, remapCueKey, removeCues, setCueEnd, setCueStart, setLineText, setLineTime, shiftCues } from '../src/lib/lrc'
 
 const LRC = [
     '[ti:晴天]',
@@ -65,6 +65,43 @@ test.describe('lrc parsing', () => {
         const rows = setLineTime(setLineTime(LRC, 4, 1, 9876), 5, 0, 6000).split('\n')
         expect(rows[4]).toBe('[00:03.50][00:09.87]從出生那年就飄著')
         expect(rows[5]).toBe('[00:06.000]童年的盪鞦韆')
+    })
+
+    test('inserting puts the line in time order with the document precision', () => {
+        const { text, index } = insertLine(LRC, 2000, '間奏')
+        expect(index).toBe(4)
+        expect(text.split('\n')[4]).toBe('[00:02.00]間奏')
+        expect(insertLine(LRC, 500, 'a').index).toBe(3) // 比第一句早：放在第一句前面，標頭之後
+        expect(insertLine('[00:01.000]a', 2000, '').text).toBe('[00:01.000]a\n[00:02.000]')
+    })
+
+    test('removing drops one timestamp, or the whole line when none are left', () => {
+        const { text, removedRows } = removeCues(LRC, ['4:1', '3:0'])
+        expect(removedRows).toEqual([3])
+        expect(text.split('\n')[3]).toBe('[00:03.50]從出生那年就飄著')
+    })
+
+    test('cue keys follow inserted and removed lines', () => {
+        expect(remapCueKey('5:0', { inserted: 4 })).toBe('6:0')
+        expect(remapCueKey('3:0', { inserted: 4 })).toBe('3:0')
+        expect(remapCueKey('5:0', { removed: [3] })).toBe('4:0')
+        expect(remapCueKey('3:0', { removed: [3] })).toBeNull()
+    })
+
+    test('ending a line early inserts a gap marker, moves it, and removes it when lines touch again', () => {
+        const song = '[00:01.00]a\n[00:05.00]b'
+        const ended = setCueEnd(song, '0:0', 3000)
+        expect(ended).toEqual({ text: '[00:01.00]a\n[00:03.00]\n[00:05.00]b', inserted: 1 })
+        expect(setCueEnd(ended.text, '0:0', 4000).text).toBe('[00:01.00]a\n[00:04.00]\n[00:05.00]b')
+        expect(setCueEnd(ended.text, '0:0', 9000).text).toBe(song) // 拉過下一句：重新接上
+        expect(setCueEnd(song, '1:0', 8000).text).toBe('[00:01.00]a\n[00:05.00]b\n[00:08.00]') // 最後一句也能設結束
+    })
+
+    test('moving a start never crosses the neighbouring timestamps', () => {
+        const song = '[00:01.00]a\n[00:05.00]b\n[00:09.00]c'
+        expect(setCueStart(song, '1:0', 3000)).toBe('[00:01.00]a\n[00:03.00]b\n[00:09.00]c')
+        expect(setCueStart(song, '1:0', 0)).toBe('[00:01.00]a\n[00:01.10]b\n[00:09.00]c')
+        expect(setCueStart(song, '1:0', 99000)).toBe('[00:01.00]a\n[00:08.90]b\n[00:09.00]c')
     })
 
     test('replaces a line text without touching its timestamps', () => {
@@ -291,4 +328,67 @@ test('ctrl + wheel zooms the timeline instead of the page', async ({ page }) => 
     await page.mouse.wheel(0, -300)
     await page.keyboard.up('Control')
     await expect.poll(async () => Number(await zoom.inputValue())).toBeGreaterThan(before)
+})
+
+/** 拖曳時間軸上的某個點（分段移動，才會觸發拖曳門檻） */
+async function dragBy(page: Page, x: number, y: number, dx: number) {
+    await page.mouse.move(x, y)
+    await page.mouse.down()
+    await page.mouse.move(x + dx / 2, y, { steps: 3 })
+    await page.mouse.move(x + dx, y, { steps: 3 })
+    await page.mouse.up()
+}
+
+test('dragging block edges sets start and end; ending early leaves a gap', async ({ page }) => {
+    await openWorkspace(page)
+    // 第一句 1.00–3.50（100px／秒）：右邊緣往左拉 100px → 2.50 結束，插入空白標記
+    let box = (await block(page, '3:0').boundingBox())!
+    await dragBy(page, box.x + box.width - 2, box.y + box.height / 2, -100)
+    await expect(page.locator('[data-cue]')).toHaveCount(4) // 空白標記不畫成區塊
+    await expect(page.getByRole('button', { name: '從 00:02.50 播放' })).toBeVisible()
+    await expect(page.locator('li[data-line="4"] input[data-lyric]')).toHaveValue('')
+
+    // 第二句（已因插入變成第 5 行）左邊緣往左拉 50px → 3.00 開始
+    box = (await block(page, '5:0').boundingBox())!
+    await dragBy(page, box.x + 2, box.y + box.height / 2, -50)
+    await expect(page.getByRole('button', { name: '從 00:03.00 播放' })).toBeVisible()
+
+    // 第一句右邊緣拉過下一句：空白標記移除，兩句重新接上
+    box = (await block(page, '3:0').boundingBox())!
+    await dragBy(page, box.x + box.width - 2, box.y + box.height / 2, 200)
+    await page.getByRole('button', { name: '套用歌詞' }).click()
+    expect(await lyricRows(page)).toEqual([
+        '[00:01.00]故事的小黃花',
+        '[00:03.00][00:08.00]從出生那年就飄著',
+        '[00:05.250]童年的盪鞦韆',
+    ])
+})
+
+test('double-click on empty timeline inserts a line and focuses its text', async ({ page }) => {
+    await openWorkspace(page)
+    const lane = (await page.getByRole('group', { name: '時間軸' }).boundingBox())!
+    await page.mouse.dblclick(lane.x + 20, lane.y + 60) // 0.2 秒，第一句之前
+    await page.keyboard.type('前奏')
+    await expect(page.locator('li[data-line="3"] input[data-lyric]')).toHaveValue('前奏')
+    await expect(page.getByRole('button', { name: '從 00:00.20 播放' })).toBeVisible()
+    await expect(page.getByText('下一個：00:00.20 前奏')).toBeVisible() // 打點位置跟著行號調整後仍指向第一個
+
+    // I：在播放頭插入；Delete：刪掉選取的那一句
+    await setPlayback(page, 9)
+    await page.getByRole('region', { name: '目前歌詞' }).click()
+    await page.keyboard.press('i')
+    await page.keyboard.type('間奏')
+    await expect(page.locator('[data-cue]')).toHaveCount(6)
+    await page.getByRole('region', { name: '目前歌詞' }).click()
+    await page.keyboard.press('Delete')
+    await expect(page.locator('[data-cue]')).toHaveCount(5)
+
+    await page.getByRole('button', { name: '套用歌詞' }).click()
+    expect((await lyricsField(page).inputValue()).split('\n').slice(3)).toEqual([
+        '[00:00.20]前奏',
+        '[00:01.00]故事的小黃花',
+        '[00:03.50][00:08.00]從出生那年就飄著',
+        '[00:05.250]童年的盪鞦韆',
+        '沒有時間碼的一行',
+    ])
 })

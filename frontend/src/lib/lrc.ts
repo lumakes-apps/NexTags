@@ -151,3 +151,99 @@ export function setLineTime(text: string, index: number, slot: number, ms: numbe
     rows[index] = raw.slice(0, lead) + next + body.slice(prefix.length)
     return rows.join(newlineOf(text))
 }
+
+/** 沒有文字的時間戳：LRC 用它表示「上一句在這裡結束」（間奏、空白） */
+export const isGap = (text: string) => text.trim() === ''
+
+/** 文件裡時間碼慣用的小數位數（看第一個時間碼），新插入的時間碼沿用 */
+function documentPrecision(text: string) {
+    const m = text.match(/\[\d+:\d{1,2}(?:([.:])(\d{1,3}))?\]/)
+    return { digits: m?.[2]?.length ?? 2, sep: m?.[1] ?? '.' }
+}
+
+/**
+ * 在 ms 插入一行歌詞（文字可為空＝空白標記），依時間放到檔案中的位置。
+ * 回傳新文字與新行的行號；之後的行號都會往後挪一行。
+ */
+export function insertLine(text: string, ms: number, lineText: string): { text: string; index: number } {
+    const rows = splitLines(text)
+    const { lines } = parseLrc(text)
+    const before = lines.filter(l => l.times[0] <= ms).at(-1)
+    const index = before ? before.index + 1 : (lines[0]?.index ?? rows.length)
+    const { digits, sep } = documentPrecision(text)
+    rows.splice(index, 0, `[${formatTime(Math.max(0, Math.round(ms)), digits, sep)}]${lineText}`)
+    return { text: rows.join(newlineOf(text)), index }
+}
+
+/**
+ * 刪除指定的時間戳；一行的時間戳都刪光時整行移除。
+ * 回傳新文字與被移除的行號（由小到大），讓呼叫端調整其他行號。
+ */
+export function removeCues(text: string, keys: Iterable<string>): { text: string; removedRows: number[] } {
+    const targets = new Set(keys)
+    const rows = splitLines(text)
+    const removedRows: number[] = []
+    for (const line of parseLrc(text).lines) {
+        const keep = line.times.map((_, slot) => !targets.has(cueKey(line.index, slot)))
+        if (keep.every(Boolean)) continue
+        if (!keep.some(Boolean)) {
+            removedRows.push(line.index)
+            continue
+        }
+        const raw = rows[line.index]
+        const lead = raw.length - raw.trimStart().length
+        const body = raw.slice(lead)
+        const prefix = body.match(LINE_TIMES)![0]
+        let slot = 0
+        rows[line.index] = raw.slice(0, lead) + prefix.replace(TIME_TAG, tag => (keep[slot++] ? tag : '')) + body.slice(prefix.length)
+    }
+    for (const index of [...removedRows].reverse()) rows.splice(index, 1)
+    return { text: rows.join(newlineOf(text)), removedRows }
+}
+
+/** 行號改變後（插入或刪除行）重新對應 cueKey；被刪掉的行回傳 null */
+export function remapCueKey(key: string, change: { inserted?: number; removed?: number[] }): string | null {
+    const [line, slot] = key.split(':').map(Number)
+    if (change.inserted !== undefined) return cueKey(line >= change.inserted ? line + 1 : line, slot)
+    const removed = change.removed ?? []
+    if (removed.includes(line)) return null
+    return cueKey(line - removed.filter(r => r < line).length, slot)
+}
+
+const MIN_CUE_MS = 100
+
+/**
+ * 設定某句的結束時間：後面接的是空白標記就移動它，否則插入一個；
+ * 拉到碰到下一句時移除空白標記，兩句重新接在一起。
+ * 回傳新文字與插入的行號（有插入時）。
+ */
+export function setCueEnd(text: string, key: string, endMs: number): { text: string; inserted?: number } {
+    const parsed = parseLrc(text)
+    const texts = new Map(parsed.lines.map(l => [l.index, l.text]))
+    const cues = cuesOf(parsed)
+    const i = cues.findIndex(c => cueKey(c.line, c.slot) === key)
+    if (i < 0) return { text }
+    const cue = cues[i]
+    const next = cues[i + 1]
+    const nextIsGap = next !== undefined && isGap(texts.get(next.line) ?? '')
+        && parsed.lines.find(l => l.index === next.line)!.times.length === 1
+    const following = nextIsGap ? cues[i + 2] : next
+    const end = Math.max(cue.time + MIN_CUE_MS, following ? Math.min(endMs, following.time) : endMs)
+
+    if (following && end >= following.time) {
+        return nextIsGap ? { text: removeCues(text, [cueKey(next.line, next.slot)]).text } : { text }
+    }
+    if (nextIsGap) return { text: setLineTime(text, next.line, next.slot, end) }
+    const { text: inserted, index } = insertLine(text, end, '')
+    return { text: inserted, inserted: index }
+}
+
+/** 設定某句的開始時間，不越過前一個時間戳，也不越過自己的結束 */
+export function setCueStart(text: string, key: string, startMs: number): string {
+    const cues = cuesOf(parseLrc(text))
+    const i = cues.findIndex(c => cueKey(c.line, c.slot) === key)
+    if (i < 0) return text
+    const min = i > 0 ? cues[i - 1].time + MIN_CUE_MS : 0
+    const max = cues[i + 1] ? cues[i + 1].time - MIN_CUE_MS : Infinity
+    return setLineTime(text, cues[i].line, cues[i].slot, Math.min(max, Math.max(min, startMs)))
+}

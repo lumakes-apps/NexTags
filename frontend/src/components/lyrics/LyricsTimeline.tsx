@@ -1,5 +1,5 @@
 import { useEffect, useLayoutEffect, useRef, useState } from 'react'
-import { cueKey, formatDisplayTime, type LrcCue } from '@/lib/lrc'
+import { cueKey, formatDisplayTime, isGap, type LrcCue } from '@/lib/lrc'
 
 export interface TimelineCue extends LrcCue {
     text: string
@@ -22,6 +22,10 @@ interface LyricsTimelineProps {
     onSelect: (keys: string[], mode: 'replace' | 'toggle' | 'add') => void
     /** 拖曳放開時，把選取的時間戳一起移動 deltaMs */
     onMove: (deltaMs: number) => void
+    /** 拉區塊左右邊緣：改開始時間，或改結束時間（插入／移動空白標記） */
+    onResize: (key: string, edge: 'start' | 'end', ms: number) => void
+    /** 在空白處按兩下：在該時間插入一句 */
+    onInsert: (ms: number) => void
 }
 
 const RULER_H = 20
@@ -34,6 +38,7 @@ const DRAG_THRESHOLD = 3
 
 type Gesture =
     | { kind: 'drag'; startX: number; minTime: number; moved: boolean; key: string }
+    | { kind: 'resize'; startX: number; key: string; edge: 'start' | 'end'; fromMs: number; minMs: number; maxMs: number; moved: boolean }
     | { kind: 'marquee'; startX: number; additive: boolean; inLane: boolean; moved: boolean }
 
 const formatTick = (sec: number, step: number) => {
@@ -156,12 +161,43 @@ export default function LyricsTimeline(props: LyricsTimelineProps) {
         ? Math.max(-gesture.minTime, ((pointerX - gesture.startX) / pxPerSecond) * 1000)
         : 0
 
+    const resizeMs = gesture?.kind === 'resize' && gesture.moved
+        ? Math.min(gesture.maxMs, Math.max(gesture.minMs, gesture.fromMs + ((pointerX - gesture.startX) / pxPerSecond) * 1000))
+        : null
+
+    // 空白標記（沒有文字的時間戳）不畫成區塊：上一句在那裡結束，留下空白
+    const blocks = cues.flatMap((cue, i) => {
+        if (isGap(cue.text)) return []
+        const key = cueKey(cue.line, cue.slot)
+        let start = cue.time - offset
+        let end = i + 1 < cues.length ? cues[i + 1].time - offset : Math.max(durationMs, start + 2000)
+        if (gesture?.kind === 'resize' && gesture.key === key && resizeMs !== null) {
+            if (gesture.edge === 'start') start = resizeMs - offset
+            else end = resizeMs - offset
+        }
+        const moving = selected.has(key) ? dragDeltaMs : 0
+        return [{ key, cue, left: toX(start + moving), width: Math.max(4, toX(end - start)), moving: moving !== 0 }]
+    })
+
     const onPointerDown = (e: React.PointerEvent) => {
         if (e.button !== 0) return
         const x = contentX(e.clientX)
         const key = (e.target as HTMLElement).closest<HTMLElement>('[data-cue]')?.dataset.cue
+        const edge = (e.target as HTMLElement).closest<HTMLElement>('[data-edge]')?.dataset.edge as 'start' | 'end' | undefined
         e.currentTarget.setPointerCapture(e.pointerId)
         setPointerX(x)
+        if (key && edge) {
+            // 拉邊緣：開始不越過前一個時間戳，結束不越過下一句的開始
+            const i = cues.findIndex(c => cueKey(c.line, c.slot) === key)
+            const cue = cues[i]
+            const next = cues[i + 1]
+            const following = next && isGap(next.text) ? cues[i + 2] : next
+            const end = next ? next.time : Math.max(durationMs + offset, cue.time + 2000)
+            setGesture(edge === 'start'
+                ? { kind: 'resize', startX: x, key, edge, fromMs: cue.time, minMs: i > 0 ? cues[i - 1].time + 100 : 0, maxMs: end - 100, moved: false }
+                : { kind: 'resize', startX: x, key, edge, fromMs: end, minMs: cue.time + 100, maxMs: following ? following.time : Infinity, moved: false })
+            return
+        }
         if (key) {
             if (e.shiftKey || e.metaKey || e.ctrlKey) {
                 props.onSelect([key], 'toggle')
@@ -187,7 +223,9 @@ export default function LyricsTimeline(props: LyricsTimelineProps) {
     const onPointerUp = (e: React.PointerEvent) => {
         if (!gesture) return
         const x = contentX(e.clientX)
-        if (gesture.kind === 'drag') {
+        if (gesture.kind === 'resize') {
+            if (gesture.moved && resizeMs !== null) props.onResize(gesture.key, gesture.edge, Math.round(resizeMs))
+        } else if (gesture.kind === 'drag') {
             if (gesture.moved && dragDeltaMs !== 0) props.onMove(Math.round(dragDeltaMs))
             // 在多選中點一下（沒拖）＝只選這一個
             else if (!gesture.moved && selected.size > 1) props.onSelect([gesture.key], 'replace')
@@ -201,14 +239,6 @@ export default function LyricsTimeline(props: LyricsTimelineProps) {
         }
         setGesture(null)
     }
-
-    const blocks = cues.map((cue, i) => {
-        const start = cue.time - offset
-        const end = i + 1 < cues.length ? cues[i + 1].time - offset : Math.max(durationMs, start + 2000)
-        const key = cueKey(cue.line, cue.slot)
-        const moving = selected.has(key) ? dragDeltaMs : 0
-        return { key, cue, left: toX(start + moving), width: Math.max(4, toX(end - start)), moving: moving !== 0 }
-    })
 
     const marquee = gesture?.kind === 'marquee' && gesture.moved
         ? { left: Math.min(gesture.startX, pointerX), width: Math.abs(pointerX - gesture.startX) }
@@ -229,6 +259,10 @@ export default function LyricsTimeline(props: LyricsTimelineProps) {
                 onPointerMove={onPointerMove}
                 onPointerUp={onPointerUp}
                 onPointerCancel={() => setGesture(null)}
+                onDoubleClick={e => {
+                    if ((e.target as HTMLElement).closest('[data-cue]')) return
+                    props.onInsert(Math.max(0, (contentX(e.clientX) / pxPerSecond) * 1000 + offset))
+                }}
             >
                 <canvas
                     ref={canvasRef}
@@ -249,7 +283,15 @@ export default function LyricsTimeline(props: LyricsTimelineProps) {
                         ].join(' ')}
                         style={{ left, width: w - 1, top: RULER_H + WAVE_H + 6, height: LANE_H - 8 }}
                     >
-                        {cue.text || '♪'}
+                        <span className="pointer-events-none truncate">{cue.text}</span>
+                        {(['start', 'end'] as const).map(edge => (
+                            <div
+                                key={edge}
+                                data-edge={edge}
+                                aria-hidden
+                                className={`absolute inset-y-0 w-1.5 cursor-ew-resize hover:bg-black/20 ${edge === 'start' ? 'left-0' : 'right-0'}`}
+                            />
+                        ))}
                     </div>
                 ))}
                 {marquee && (
