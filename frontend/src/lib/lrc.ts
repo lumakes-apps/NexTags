@@ -115,3 +115,33 @@ export function setLineText(text: string, index: number, newText: string): strin
     rows[index] = raw.slice(0, lead) + prefix + newText.replace(/\r?\n/g, ' ')
     return rows.join(newlineOf(text))
 }
+
+export interface LrcCue {
+    /** 原文行號 */
+    line: number
+    /** 該行第幾個時間戳 */
+    slot: number
+    time: number
+}
+
+/** 所有時間戳依時間排序（同一句重複的副歌會出現多次），打點時依這個順序前進 */
+export function cuesOf(parsed: ParsedLrc): LrcCue[] {
+    return parsed.lines
+        .flatMap(l => l.times.map((time, slot) => ({ line: l.index, slot, time })))
+        .sort((a, b) => a.time - b.time || a.line - b.line || a.slot - b.slot)
+}
+
+/** 把某一行第 slot 個時間戳改成 ms，小數位數沿用原本的寫法 */
+export function setLineTime(text: string, index: number, slot: number, ms: number): string {
+    const rows = splitLines(text)
+    const raw = rows[index]
+    const lead = raw.length - raw.trimStart().length
+    const body = raw.slice(lead)
+    const prefix = body.match(LINE_TIMES)?.[0]
+    if (prefix === undefined) return text
+    let n = 0
+    const next = prefix.replace(TIME_TAG, (tag, _min, _sec, sep: string | undefined, frac: string | undefined) =>
+        n++ === slot ? `[${formatTime(Math.max(0, Math.round(ms)), frac?.length ?? 0, sep ?? '.')}]` : tag)
+    rows[index] = raw.slice(0, lead) + next + body.slice(prefix.length)
+    return rows.join(newlineOf(text))
+}

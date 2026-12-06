@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { activeLineAt, parseLrc, setLineText, shiftLines } from '../src/lib/lrc'
+import { activeLineAt, cuesOf, parseLrc, setLineText, setLineTime, shiftLines } from '../src/lib/lrc'
 
 const LRC = [
     '[ti:晴天]',
@@ -52,6 +52,16 @@ test.describe('lrc parsing', () => {
 
     test('moves word-level timestamps along with the line', () => {
         expect(shiftLines('[00:01.00]<00:01.00>故事<00:01.50>的', [0], 1000)).toBe('[00:02.00]<00:02.00>故事<00:02.50>的')
+    })
+
+    test('cues walk every timestamp in time order, repeated chorus lines included', () => {
+        expect(cuesOf(parseLrc(LRC)).map(c => [c.line, c.slot])).toEqual([[3, 0], [4, 0], [5, 0], [4, 1]])
+    })
+
+    test('setting one timestamp keeps the others and the original precision', () => {
+        const rows = setLineTime(setLineTime(LRC, 4, 1, 9876), 5, 0, 6000).split('\n')
+        expect(rows[4]).toBe('[00:03.50][00:09.87]從出生那年就飄著')
+        expect(rows[5]).toBe('[00:06.000]童年的盪鞦韆')
     })
 
     test('replaces a line text without touching its timestamps', () => {
@@ -167,3 +177,44 @@ test('batch shift and inline edits are saved back into the lyrics', async ({ pag
     ].join('\n'))
 })
 
+
+const setPlayback = (page: Page, seconds: number) =>
+    page.locator('audio').evaluate((a: HTMLAudioElement, t) => { a.currentTime = t }, seconds)
+
+test('tapping stamps the current time and walks the cues in time order', async ({ page }) => {
+    const calls = await openEditor(page)
+    const tap = page.getByRole('button', { name: '打點', exact: true })
+    await expect(page.getByText('下一個：00:01.00 故事的小黃花')).toBeVisible()
+
+    // 點時間碼：跳過去，並把打點位置移到那裡
+    await page.getByRole('button', { name: '從 00:03.50 播放' }).click()
+    await expect(page.getByRole('button', { name: '從 00:03.50 播放（下一個打點位置）' })).toBeVisible()
+
+    // 鍵盤：一次按鍵只打一次點
+    await setPlayback(page, 4.2)
+    await tap.focus()
+    await page.keyboard.press('Enter')
+    await expect(page.getByRole('button', { name: '從 00:04.20 播放' })).toBeVisible()
+    await expect(page.getByText('下一個：00:05.25 童年的盪鞦韆')).toBeVisible()
+
+    // 滑鼠
+    await setPlayback(page, 6)
+    await tap.click()
+    await expect(page.getByText('下一個：00:08.00 從出生那年就飄著')).toBeVisible()
+
+    // 空白鍵打副歌的第二次出現，之後到底
+    await setPlayback(page, 9.5)
+    await tap.focus()
+    await page.keyboard.press('Space')
+    await expect(page.getByText('已經打到最後一句')).toBeVisible()
+    await expect(tap).toBeDisabled()
+
+    await page.getByRole('button', { name: '保存變更' }).click()
+    await expect.poll(() => calls.saves.length).toBe(1)
+    const lyrics = (calls.saves[0].tags as Record<string, string>[])[0].lyrics
+    expect(lyrics.split('\n').slice(3, 6)).toEqual([
+        '[00:01.00]故事的小黃花',
+        '[00:04.20][00:09.50]從出生那年就飄著',
+        '[00:06.000]童年的盪鞦韆',
+    ])
+})

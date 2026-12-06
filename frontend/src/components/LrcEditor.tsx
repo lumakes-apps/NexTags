@@ -2,7 +2,7 @@ import { useEffect, useMemo, useRef, useState, useId } from 'react'
 import { Button } from '@/components/ui/button'
 import { Input } from '@/components/ui/input'
 import { NativeSelect } from '@/components/ui/native-select'
-import { activeLineAt, formatDisplayTime, parseLrc, setLineText, shiftLines } from '@/lib/lrc'
+import { activeLineAt, cuesOf, formatDisplayTime, parseLrc, setLineText, setLineTime, shiftLines, type LrcCue } from '@/lib/lrc'
 
 interface LrcEditorProps {
     value: string
@@ -23,9 +23,14 @@ export default function LrcEditor({ value, onChange, audioSrc }: LrcEditorProps)
     const [selected, setSelected] = useState<Set<number>>(new Set())
     const [shiftSeconds, setShiftSeconds] = useState('0.5')
     const [shiftError, setShiftError] = useState<string | null>(null)
+    // 下一次打點要寫入的時間戳；undefined 代表從第一個開始，null 代表已打到最後
+    const [cursor, setCursor] = useState<Pick<LrcCue, 'line' | 'slot'> | null | undefined>(undefined)
 
     const parsed = useMemo(() => parseLrc(value), [value])
     const active = activeLineAt(parsed, positionMs)
+    const cues = useMemo(() => cuesOf(parsed), [parsed])
+    const target = cursor === undefined ? cues[0] : cues.find(c => c.line === cursor?.line && c.slot === cursor?.slot)
+    const targetLine = target && parsed.lines.find(l => l.index === target.line)
 
     // timeupdate 一秒只觸發約 4 次，播放中改用 requestAnimationFrame 讓高亮跟得上
     useEffect(() => {
@@ -89,6 +94,18 @@ export default function LrcEditor({ value, onChange, audioSrc }: LrcEditorProps)
         onChange(next)
     }
 
+    // 打點：把目前播放時間寫進游標所在的時間戳，再依時間順序前進到下一個
+    const stamp = () => {
+        const audio = audioRef.current
+        if (!audio || !target) return
+        const ms = audio.currentTime * 1000 + parsed.offset
+        const next = cues[cues.indexOf(target) + 1]
+        onChange(setLineTime(value, target.line, target.slot, ms))
+        setCursor(next ? { line: next.line, slot: next.slot } : null)
+    }
+
+    const isTarget = (line: number, slot: number) => target?.line === line && target.slot === slot
+
     return (
         <div className="space-y-3">
             <audio
@@ -116,6 +133,35 @@ export default function LrcEditor({ value, onChange, audioSrc }: LrcEditorProps)
                     {SPEEDS.map(s => <option key={s} value={s}>{s}×</option>)}
                 </NativeSelect>
             </div>
+
+            {parsed.lines.length > 0 && (
+                <div className="space-y-1 rounded-md border bg-gray-50 p-2">
+                    <div className="flex items-center gap-2">
+                        <Button
+                            size="sm"
+                            disabled={!target}
+                            aria-describedby={`${id}-stamp-target`}
+                            // click 要等放開才觸發，會讓每次打點都晚一點；改在按下的瞬間記錄時間
+                            onPointerDown={e => { if (e.button === 0) stamp() }}
+                            onKeyDown={e => {
+                                if (e.key !== ' ' && e.key !== 'Enter') return
+                                e.preventDefault()
+                                if (!e.repeat) stamp()
+                            }}
+                            // 輔助科技觸發的 click 沒有對應的按下事件（detail 為 0）
+                            onClick={e => { if (e.detail === 0) stamp() }}
+                        >
+                            打點
+                        </Button>
+                        <p id={`${id}-stamp-target`} className="min-w-0 truncate text-sm">
+                            {target && targetLine
+                                ? <>下一個：<span className="font-mono text-blue-600">{formatDisplayTime(target.time)}</span> {targetLine.text}</>
+                                : '已經打到最後一句'}
+                        </p>
+                    </div>
+                    <p className="text-xs text-gray-500">播放時在每句開始唱的瞬間按「打點」，會把目前時間寫進這一句並跳到下一句；焦點在按鈕上時可以連按空白鍵或 Enter。點清單裡的時間可以跳回那一句重打。</p>
+                </div>
+            )}
 
             {parsed.lines.length === 0 ? (
                 <p className="text-sm text-gray-500">沒有偵測到 LRC 時間碼（例如 [00:12.34]），請切回一般編輯輸入歌詞。</p>
@@ -166,9 +212,12 @@ export default function LrcEditor({ value, onChange, audioSrc }: LrcEditorProps)
                                         <button
                                             key={i}
                                             type="button"
-                                            onClick={() => seekTo(t - parsed.offset)}
-                                            className="font-mono text-xs text-blue-600 hover:underline"
-                                            aria-label={`從 ${formatDisplayTime(t)} 播放`}
+                                            onClick={() => {
+                                                seekTo(t - parsed.offset)
+                                                setCursor({ line: line.index, slot: i })
+                                            }}
+                                            className={`rounded px-0.5 font-mono text-xs text-blue-600 hover:underline ${isTarget(line.index, i) ? 'bg-amber-100 ring-1 ring-amber-400' : ''}`}
+                                            aria-label={`從 ${formatDisplayTime(t)} 播放${isTarget(line.index, i) ? '（下一個打點位置）' : ''}`}
                                         >
                                             {formatDisplayTime(t)}
                                         </button>
