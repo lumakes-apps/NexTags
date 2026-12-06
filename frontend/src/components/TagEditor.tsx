@@ -3,6 +3,7 @@ import type { Dispatch, SetStateAction } from 'react'
 import ArtistTagInput from '@/components/ArtistTagInput';
 import { useAutoSort } from '@/lib/useAutoSort';
 import MoveConfirmDialog from '@/components/MoveConfirmDialog';
+import LrcEditor from '@/components/LrcEditor';
 import { cleanLyricsWithAI, useIntegrationAvailable } from '@/lib/integrations';
 import { cancelPendingMove, fetchPendingMoves, previewMove, type MoveChoice, type MovePreview, type PendingMove } from '@/lib/songTags';
 import {
@@ -21,7 +22,7 @@ import { NativeSelect } from '@/components/ui/native-select';
 import { useModalDialog } from '@/lib/dialog';
 import { toast } from 'sonner';
 import { Switch } from '@/components/ui/switch';
-import { X, Save, Upload, Image as ImageIcon, Sparkles, AudioLines } from 'lucide-react';
+import { X, Save, Upload, Image as ImageIcon, Sparkles, AudioLines, ListMusic } from 'lucide-react';
 
 interface Song {
   Title: string;
@@ -87,6 +88,8 @@ export default function TagEditor({ song, onClose, onSave }: TagEditorProps) {
   const [moveRequest, setMoveRequest] = useState<{ song: Song; preview: MovePreview & { proposal: NonNullable<MovePreview['proposal']> } } | null>(null);
   const [pendingMove, setPendingMove] = useState<PendingMove | null>(null);
   const [lyricsError, setLyricsError] = useState<string | null>(null);
+  // 歌詞進階模式：播放音檔、逐行對照、批次位移時間；和一般 textarea 編輯同一份字串
+  const [advancedLyrics, setAdvancedLyrics] = useState(false);
   // 未啟用 AI 歌詞整合或未設定金鑰時不顯示整理按鈕
   const aiLyricsAvailable = useIntegrationAvailable('ai_lyrics');
   const titleId = useId();
@@ -112,6 +115,7 @@ export default function TagEditor({ song, onClose, onSave }: TagEditorProps) {
   useEffect(() => {
     if (song) {
       setSaveError(null);
+      setAdvancedLyrics(false);
       setEditedSong({
         ...song,
         AlbumArtist: song.AlbumArtist || '',
@@ -705,7 +709,18 @@ export default function TagEditor({ song, onClose, onSave }: TagEditorProps) {
           <div className="bg-white rounded-lg border p-4 space-y-3">
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="text-gray-500" htmlFor={`${fid}-lyrics`}>歌詞 (Lyrics)</label>
+                <label className="text-gray-500" htmlFor={advancedLyrics ? undefined : `${fid}-lyrics`}>歌詞 (Lyrics)</label>
+                <div className="flex items-center gap-1">
+                <Button
+                  variant="clear"
+                  size="sm"
+                  onClick={() => setAdvancedLyrics(v => !v)}
+                  aria-pressed={advancedLyrics}
+                  className="text-xs rounded-full"
+                >
+                  <ListMusic className="size-4" />
+                  {advancedLyrics ? '一般編輯' : '進階編輯'}
+                </Button>
                 {aiLyricsAvailable && (
                   <Button
                     variant="clear"
@@ -719,8 +734,18 @@ export default function TagEditor({ song, onClose, onSave }: TagEditorProps) {
                     {loading ? '處理中...' : ''}
                   </Button>
                 )}
+                </div>
               </div>
               {lyricsError && <p role="alert" className="text-sm text-red-600 mt-1">{lyricsError}</p>}
+              {advancedLyrics ? (
+                <div className="mt-2">
+                  <LrcEditor
+                    value={editedSong.Lyrics || ''}
+                    onChange={(value) => handleInputChange('Lyrics', value)}
+                    audioSrc={`/api/audios/stream?path=${encodeURIComponent(song.FilePath)}`}
+                  />
+                </div>
+              ) : (
               <textarea
                 id={`${fid}-lyrics`}
                 value={editedSong.Lyrics || ''}
@@ -729,6 +754,7 @@ export default function TagEditor({ song, onClose, onSave }: TagEditorProps) {
                 rows={12}
                 className="w-full px-3 py-2 mt-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 resize-vertical"
               />
+              )}
             </div>
           </div>
         </div>

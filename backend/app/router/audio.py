@@ -1,4 +1,5 @@
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from app.schemas.audios import AudioTagsRequest, AudioTagsResponse, AudioUpdateRequest, AudioUpdateResponse, MovePreviewRequest
 from app.dependencies.path_rules import propose_path
@@ -17,6 +18,7 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 import math
+import mimetypes
 
 router = APIRouter(prefix="/audios", tags=["tools"])
 MUSIC_ROOT = Path('/Music')
@@ -568,6 +570,18 @@ async def get_audios(
         raise HTTPException(status_code=404, detail="config.yaml 檔案不存在")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"獲取音訊檔案時發生錯誤: {str(e)}")
+
+@router.get("/stream")
+async def stream_audio(path: str = Query(..., description="音訊檔案完整路徑")):
+    """串流音檔給前端播放器（FileResponse 支援 Range，可自由拖曳進度）"""
+    if not Path(path).resolve().is_relative_to(MUSIC_ROOT.resolve()):
+        raise HTTPException(status_code=400, detail="音檔必須位於音樂資料夾內")
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="檔案不存在")
+    mime_type, _ = mimetypes.guess_type(path)
+    if not mime_type or not mime_type.startswith('audio/'):
+        raise HTTPException(status_code=400, detail="檔案不是音訊格式")
+    return FileResponse(path=path, media_type=mime_type)
 
 @router.get("/debug-tags")
 async def debug_audio_tags(file_path: str = Query(..., description="音訊檔案完整路徑")):
