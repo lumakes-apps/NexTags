@@ -1,8 +1,9 @@
 from fastapi import APIRouter, HTTPException, Query
+from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from app.schemas.audios import AudioTagsRequest, AudioTagsResponse, AudioUpdateRequest, AudioUpdateResponse, MovePreviewRequest
 from app.dependencies.path_rules import propose_path
-from app.services import pending_moves
+from app.services import pending_moves, audio_preview
 from app.dependencies.mp3tag_reader import read_audio_tags
 from app.dependencies.mp3tag_writer import write_tags
 from app.dependencies.redis_cache import redis_cache
@@ -14,6 +15,7 @@ from app.router.config import get_config
 from app.services.shared_state import RedisDoc
 import os
 import asyncio
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 import math
@@ -568,6 +570,39 @@ async def get_audios(
         raise HTTPException(status_code=404, detail="config.yaml 檔案不存在")
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"獲取音訊檔案時發生錯誤: {str(e)}")
+
+class PreviewRequest(BaseModel):
+    path: str
+
+
+_PREVIEW_EXTENSIONS = {'.flac', '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.wma'}
+
+
+@router.post("/preview")
+async def create_audio_preview(request: PreviewRequest):
+    """歌詞工作區用：產生（或取用快取的）128k MP3 預覽與音波峰值"""
+    path = request.path
+    if not Path(path).resolve().is_relative_to(MUSIC_ROOT.resolve()):
+        raise HTTPException(status_code=400, detail="音檔必須位於音樂資料夾內")
+    if not os.path.isfile(path):
+        raise HTTPException(status_code=404, detail="檔案不存在")
+    if os.path.splitext(path)[1].lower() not in _PREVIEW_EXTENSIONS:
+        raise HTTPException(status_code=400, detail="檔案不是音訊格式")
+    try:
+        preview = await asyncio.get_event_loop().run_in_executor(None, audio_preview.ensure_preview, path)
+    except subprocess.CalledProcessError as e:
+        raise HTTPException(status_code=500, detail=f"轉檔失敗：{e.stderr.decode(errors='replace')[-300:]}")
+    return {**preview, "audio_url": f"/api/audios/preview/{preview['key']}.mp3"}
+
+
+@router.get("/preview/{key}.mp3")
+async def get_audio_preview(key: str):
+    """預覽音檔（FileResponse 支援 Range，可自由拖曳進度）"""
+    path = audio_preview.cached_audio(key)
+    if not path:
+        raise HTTPException(status_code=404, detail="預覽不存在，請重新開啟")
+    return FileResponse(path=path, media_type="audio/mpeg")
+
 
 @router.get("/debug-tags")
 async def debug_audio_tags(file_path: str = Query(..., description="音訊檔案完整路徑")):
