@@ -30,7 +30,14 @@ class AudioStreamTests(unittest.TestCase):
         response = self.client.get('/audios/stream', params={'path': str(self.song)})
         self.assertEqual(response.status_code, 200)
         self.assertEqual(response.content, b'0123456789')
-        self.assertTrue(response.headers['content-type'].startswith('audio/'))
+        self.assertEqual(response.headers['content-type'], 'audio/flac')
+
+    def test_content_type_does_not_depend_on_system_mimetypes(self):
+        song = self.root / 'song.M4A'
+        song.write_bytes(b'x')
+        with patch('mimetypes.guess_type', return_value=(None, None)):
+            response = self.client.get('/audios/stream', params={'path': str(song)})
+        self.assertEqual(response.headers['content-type'], 'audio/mp4')
 
     def test_honours_range_requests_for_seeking(self):
         response = self.client.get('/audios/stream', params={'path': str(self.song)}, headers={'Range': 'bytes=2-4'})

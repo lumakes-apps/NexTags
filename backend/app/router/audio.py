@@ -18,7 +18,6 @@ import asyncio
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 import math
-import mimetypes
 
 router = APIRouter(prefix="/audios", tags=["tools"])
 MUSIC_ROOT = Path('/Music')
@@ -571,6 +570,12 @@ async def get_audios(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"獲取音訊檔案時發生錯誤: {str(e)}")
 
+# 不靠系統的 mimetypes：Linux 容器裡沒有 .flac 的對應，會被誤判成非音訊
+_STREAM_MIME_TYPES = {
+    '.flac': 'audio/flac', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4',
+    '.aac': 'audio/aac', '.ogg': 'audio/ogg', '.wma': 'audio/x-ms-wma',
+}
+
 @router.get("/stream")
 async def stream_audio(path: str = Query(..., description="音訊檔案完整路徑")):
     """串流音檔給前端播放器（FileResponse 支援 Range，可自由拖曳進度）"""
@@ -578,8 +583,8 @@ async def stream_audio(path: str = Query(..., description="音訊檔案完整路
         raise HTTPException(status_code=400, detail="音檔必須位於音樂資料夾內")
     if not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="檔案不存在")
-    mime_type, _ = mimetypes.guess_type(path)
-    if not mime_type or not mime_type.startswith('audio/'):
+    mime_type = _STREAM_MIME_TYPES.get(os.path.splitext(path)[1].lower())
+    if not mime_type:
         raise HTTPException(status_code=400, detail="檔案不是音訊格式")
     return FileResponse(path=path, media_type=mime_type)
 
