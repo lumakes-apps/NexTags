@@ -1,5 +1,5 @@
 import { expect, test, type Page } from '@playwright/test'
-import { activeLineAt, cuesOf, parseLrc, setLineText, setLineTime, shiftLines } from '../src/lib/lrc'
+import { activeLineAt, cuesOf, parseLrc, setLineText, setLineTime, shiftCues } from '../src/lib/lrc'
 
 const LRC = [
     '[ti:晴天]',
@@ -32,26 +32,29 @@ test.describe('lrc parsing', () => {
         expect(activeLineAt(withOffset, 500)).toBe(4) // 1000 - 500 生效
     })
 
-    test('shifting touches only the selected lines and keeps their precision', () => {
-        const shifted = shiftLines(LRC, [4, 5], 1500)!
-        const rows = shifted.split('\n')
+    test('shifting touches only the selected timestamps and keeps their precision', () => {
+        const rows = shiftCues(LRC, ['4:0', '4:1', '5:0'], 1500)!.split('\n')
         expect(rows[3]).toBe('[00:01.00]故事的小黃花')
         expect(rows[4]).toBe('[00:05.00][00:09.50]從出生那年就飄著')
         expect(rows[5]).toBe('[00:06.750]童年的盪鞦韆')
         expect(rows.filter((_, i) => i !== 4 && i !== 5)).toEqual(LRC.split('\n').filter((_, i) => i !== 4 && i !== 5))
     })
 
+    test('one occurrence of a repeated chorus line can move on its own', () => {
+        expect(shiftCues(LRC, ['4:1'], -500)!.split('\n')[4]).toBe('[00:03.50][00:07.50]從出生那年就飄著')
+    })
+
     test('shifting across a minute boundary and with CRLF line endings', () => {
-        expect(shiftLines('[00:59.90]a\r\n[01:00.00]b', [0], 200)).toBe('[01:00.10]a\r\n[01:00.00]b')
+        expect(shiftCues('[00:59.90]a\r\n[01:00.00]b', ['0:0'], 200)).toBe('[01:00.10]a\r\n[01:00.00]b')
     })
 
     test('refuses a shift that would go below zero', () => {
-        expect(shiftLines(LRC, [3], -1001)).toBeNull()
-        expect(shiftLines(LRC, [3], -1000)!.split('\n')[3]).toBe('[00:00.00]故事的小黃花')
+        expect(shiftCues(LRC, ['3:0'], -1001)).toBeNull()
+        expect(shiftCues(LRC, ['3:0'], -1000)!.split('\n')[3]).toBe('[00:00.00]故事的小黃花')
     })
 
-    test('moves word-level timestamps along with the line', () => {
-        expect(shiftLines('[00:01.00]<00:01.00>故事<00:01.50>的', [0], 1000)).toBe('[00:02.00]<00:02.00>故事<00:02.50>的')
+    test('word-level timestamps move with single-timestamp lines', () => {
+        expect(shiftCues('[00:01.00]<00:01.00>故事<00:01.50>的', ['0:0'], 1000)).toBe('[00:02.00]<00:02.00>故事<00:02.50>的')
     })
 
     test('cues walk every timestamp in time order, repeated chorus lines included', () => {
@@ -70,6 +73,7 @@ test.describe('lrc parsing', () => {
 })
 
 const PATH = '/Music/B 人聲/Music/周杰倫/葉惠美/03 - 晴天.flac'
+const PREVIEW_URL = '/api/audios/preview/0123456789abcdef0123456789abcdef01234567.mp3'
 
 /** 10 秒靜音 WAV，讓播放器可以載入與拖曳 */
 function silentWav(seconds = 10, rate = 8000) {
@@ -82,17 +86,16 @@ function silentWav(seconds = 10, rate = 8000) {
     return buf
 }
 
-async function openEditor(page: Page) {
+async function openTagEditor(page: Page) {
     const song = {
         Title: '晴天', Artist: '周杰倫', Album: '葉惠美', TrackNumber: '3', MainFolder: 'B 人聲', FilePath: PATH,
         Genre: [], Language: 'chi', Favorite: 'False', Cover: '', Lyrics: LRC,
     }
-    const calls = { saves: [] as Record<string, unknown>[], streams: [] as string[] }
+    const calls = { saves: [] as Record<string, unknown>[], previews: [] as string[] }
     await page.route('**/api/**', async route => {
         const url = new URL(route.request().url())
         const endpoint = url.pathname.replace('/api/', '')
-        if (endpoint === 'audios/stream') {
-            calls.streams.push(url.searchParams.get('path') ?? '')
+        if (url.pathname === PREVIEW_URL) {
             // 和後端 FileResponse 一樣回應 Range，瀏覽器才允許拖曳進度
             const wav = silentWav()
             const range = route.request().headers()['range']?.match(/bytes=(\d+)-(\d*)/)
@@ -112,6 +115,10 @@ async function openEditor(page: Page) {
         if (endpoint === 'audios') {
             response = { audio_files: [song], allow_folders: ['B 人聲'], supported_languages: { chi: '中文' },
                 pagination: { current_page: 1, total_pages: 1, total_count: 1 } }
+        } else if (endpoint === 'audios/preview') {
+            calls.previews.push(route.request().postDataJSON().path)
+            response = { key: 'k', audio_url: PREVIEW_URL, duration: 10, peaks_per_second: 100,
+                peaks: Array.from({ length: 1000 }, (_, i) => Math.abs(Math.sin(i / 20))) }
         } else if (endpoint === 'tags/languages') {
             response = { chi: '中文' }
         } else if (endpoint === 'tags/tags' || endpoint === 'tags/artists' || endpoint === 'audios/pending-moves') {
@@ -129,92 +136,159 @@ async function openEditor(page: Page) {
     await page.goto('/')
     await page.locator('tbody tr').getByRole('button').click()
     await expect(page.getByRole('heading', { name: '編輯標籤' })).toBeVisible()
-    await page.getByRole('button', { name: '進階編輯' }).click()
     return calls
 }
 
-test('advanced mode streams the song and lists timed lines', async ({ page }) => {
-    const calls = await openEditor(page)
-    const list = page.getByRole('list', { name: '歌詞時間軸' })
-    await expect(list.getByRole('listitem')).toHaveCount(3)
-    await expect(page.getByLabel('第 5 行歌詞')).toHaveValue('從出生那年就飄著')
-    await expect.poll(() => calls.streams).toContain(PATH)
+async function openWorkspace(page: Page) {
+    const calls = await openTagEditor(page)
+    await page.getByRole('button', { name: '進階編輯' }).click()
+    const workspace = page.getByRole('dialog', { name: '歌詞工作區：晴天' })
+    await expect(workspace).toBeVisible()
+    await expect(page.getByRole('button', { name: '播放', exact: true })).toBeEnabled()
+    await page.waitForFunction(() => (document.querySelector('audio')?.seekable.length ?? 0) > 0)
+    return { calls, workspace }
+}
+
+const setPlayback = (page: Page, seconds: number) =>
+    page.locator('audio').evaluate((a: HTMLAudioElement, t) => { a.currentTime = t }, seconds)
+const block = (page: Page, key: string) => page.locator(`[data-cue="${key}"]`)
+const lyricsField = (page: Page) => page.getByRole('textbox', { name: '歌詞 (Lyrics)' })
+const lyricRows = async (page: Page) => (await lyricsField(page).inputValue()).split('\n').slice(3, 6)
+
+test('the workspace is offered only on large screens', async ({ page }) => {
+    await page.setViewportSize({ width: 800, height: 900 })
+    await openTagEditor(page)
+    await expect(page.getByRole('button', { name: '進階編輯' })).toBeHidden()
+    await page.setViewportSize({ width: 1280, height: 900 })
+    await expect(page.getByRole('button', { name: '進階編輯' })).toBeVisible()
 })
 
-test('clicking a timestamp seeks and highlights that line', async ({ page }) => {
-    await openEditor(page)
+test('opening prepares the preview and lists timed lines', async ({ page }) => {
+    const { calls, workspace } = await openWorkspace(page)
+    expect(new Set(calls.previews)).toEqual(new Set([PATH])) // 開發模式的 StrictMode 會送兩次
+    await expect(workspace.getByRole('list', { name: '歌詞時間軸' }).getByRole('listitem')).toHaveCount(3)
+    await expect(page.locator('[data-cue]')).toHaveCount(4) // 副歌的第二次出現也是一個區塊
+})
+
+test('clicking a timestamp seeks, highlights the line and shows it large', async ({ page }) => {
+    const { workspace } = await openWorkspace(page)
     await page.getByRole('button', { name: '從 00:05.25 播放' }).click()
     await expect(page.locator('li[aria-current="true"]')).toHaveAttribute('data-line', '5')
+    await expect(workspace.getByRole('region', { name: '目前歌詞' })).toContainText('童年的盪鞦韆')
     await page.getByRole('button', { name: '從 00:08.00 播放' }).click()
     await expect(page.locator('li[aria-current="true"]')).toHaveAttribute('data-line', '4')
 })
 
-test('batch shift and inline edits are saved back into the lyrics', async ({ page }) => {
-    const calls = await openEditor(page)
-    await page.getByLabel('全選').check()
-    await page.getByLabel('位移秒數').fill('1')
-    await page.getByRole('button', { name: '延後' }).click()
-    await page.getByLabel('第 4 行歌詞').fill('故事的小黃花。')
-
-    await page.getByRole('button', { name: '提前' }).click()
-    await page.getByRole('button', { name: '提前' }).click()
-    await page.getByRole('button', { name: '提前' }).click()
-    await expect(page.getByRole('alert')).toHaveText('有時間會變成負數，未套用')
-
-    // 切回一般編輯，看到同一份文字
-    await page.getByRole('button', { name: '一般編輯' }).click()
-    await expect(page.getByLabel('歌詞 (Lyrics)')).toHaveValue(/\[00:00\.00\]故事的小黃花。/)
-
-    await page.getByRole('button', { name: '保存變更' }).click()
-    await expect.poll(() => calls.saves.length).toBe(1)
-    const lyrics = (calls.saves[0].tags as Record<string, string>[])[0].lyrics
-    expect(lyrics).toBe([
-        '[ti:晴天]', '[ar:周杰倫]', '',
-        '[00:00.00]故事的小黃花。',
-        '[00:02.50][00:07.00]從出生那年就飄著',
-        '[00:04.250]童年的盪鞦韆',
-        '沒有時間碼的一行',
-    ].join('\n'))
-})
-
-
-const setPlayback = (page: Page, seconds: number) =>
-    page.locator('audio').evaluate((a: HTMLAudioElement, t) => { a.currentTime = t }, seconds)
-
 test('tapping stamps the current time and walks the cues in time order', async ({ page }) => {
-    const calls = await openEditor(page)
+    await openWorkspace(page)
     const tap = page.getByRole('button', { name: '打點', exact: true })
     await expect(page.getByText('下一個：00:01.00 故事的小黃花')).toBeVisible()
 
-    // 點時間碼：跳過去，並把打點位置移到那裡
     await page.getByRole('button', { name: '從 00:03.50 播放' }).click()
-    await expect(page.getByRole('button', { name: '從 00:03.50 播放（下一個打點位置）' })).toBeVisible()
-
-    // 鍵盤：一次按鍵只打一次點
     await setPlayback(page, 4.2)
     await tap.focus()
-    await page.keyboard.press('Enter')
-    await expect(page.getByRole('button', { name: '從 00:04.20 播放' })).toBeVisible()
+    await page.keyboard.press('Enter') // 一次按鍵只打一次點
     await expect(page.getByText('下一個：00:05.25 童年的盪鞦韆')).toBeVisible()
 
-    // 滑鼠
     await setPlayback(page, 6)
     await tap.click()
     await expect(page.getByText('下一個：00:08.00 從出生那年就飄著')).toBeVisible()
 
-    // 空白鍵打副歌的第二次出現，之後到底
+    // 焦點不在輸入框時，Enter 是打點快捷鍵
     await setPlayback(page, 9.5)
-    await tap.focus()
-    await page.keyboard.press('Space')
+    await page.getByRole('region', { name: '目前歌詞' }).click()
+    await page.keyboard.press('Enter')
     await expect(page.getByText('已經打到最後一句')).toBeVisible()
-    await expect(tap).toBeDisabled()
 
-    await page.getByRole('button', { name: '保存變更' }).click()
-    await expect.poll(() => calls.saves.length).toBe(1)
-    const lyrics = (calls.saves[0].tags as Record<string, string>[])[0].lyrics
-    expect(lyrics.split('\n').slice(3, 6)).toEqual([
+    await page.getByRole('button', { name: '套用歌詞' }).click()
+    expect(await lyricRows(page)).toEqual([
         '[00:01.00]故事的小黃花',
         '[00:04.20][00:09.50]從出生那年就飄著',
         '[00:06.000]童年的盪鞦韆',
     ])
+})
+
+test('dragging a block moves its time; shift-click and box-select pick several', async ({ page }) => {
+    await openWorkspace(page)
+    // 預設縮放 100px／秒：往右拖 50px＝延後 0.5 秒
+    const box = (await block(page, '3:0').boundingBox())!
+    await page.mouse.move(box.x + 10, box.y + box.height / 2)
+    await page.mouse.down()
+    await page.mouse.move(box.x + 35, box.y + box.height / 2, { steps: 3 })
+    await page.mouse.move(box.x + 60, box.y + box.height / 2, { steps: 3 })
+    await page.mouse.up()
+    await expect(page.getByRole('button', { name: '從 00:01.50 播放' })).toBeVisible()
+    await expect(block(page, '3:0')).toHaveClass(/bg-blue-500/)
+
+    await block(page, '5:0').click({ modifiers: ['Shift'] })
+    await expect(page.getByText('已選 2 個時間')).toBeVisible()
+
+    // 在歌詞列上緣的空白處框選 3.6–7 秒：碰到 4:0（3.5–5.25）與 5:0（5.25–8），不碰 3:0（1.5–3.5）
+    const lane = (await page.getByRole('group', { name: '時間軸' }).boundingBox())!
+    const y = lane.y + 20 + 96 + 3
+    await page.mouse.move(lane.x + 360, y)
+    await page.mouse.down()
+    await page.mouse.move(lane.x + 500, y, { steps: 3 })
+    await page.mouse.move(lane.x + 700, y, { steps: 3 })
+    await page.mouse.up()
+    await expect(page.getByText('已選 2 個時間')).toBeVisible()
+    await expect(block(page, '4:0')).toHaveClass(/bg-blue-500/)
+    await expect(block(page, '3:0')).not.toHaveClass(/bg-blue-500/)
+})
+
+test('arrow keys nudge the selection by the step, and undo/redo work', async ({ page }) => {
+    await openWorkspace(page)
+    await page.getByLabel('選取第 6 行').check()
+    await page.getByLabel('步進').fill('0.05')
+    await page.getByRole('region', { name: '目前歌詞' }).click()
+    await page.keyboard.press('ArrowRight')
+    await page.keyboard.press('ArrowRight')
+    await expect(page.getByRole('button', { name: '從 00:05.35 播放' })).toBeVisible()
+    await page.keyboard.press('Shift+ArrowLeft')
+    await expect(page.getByRole('button', { name: '從 00:04.85 播放' })).toBeVisible()
+
+    await page.keyboard.press('ControlOrMeta+z') // 連續微調合併成一步
+    await expect(page.getByRole('button', { name: '從 00:05.25 播放' })).toBeVisible()
+    await page.keyboard.press('ControlOrMeta+Shift+z')
+    await expect(page.getByRole('button', { name: '從 00:04.85 播放' })).toBeVisible()
+
+    await page.getByLabel('步進').fill('3')
+    await page.getByRole('region', { name: '目前歌詞' }).click()
+    await page.keyboard.press('ArrowLeft') // 4.85 → 1.85
+    await page.keyboard.press('ArrowLeft') // 會變成負數
+    await expect(page.getByRole('button', { name: '從 00:01.85 播放' })).toBeVisible()
+    await expect(page.getByRole('alert')).toHaveText('有時間會變成負數，未套用')
+})
+
+test('cancel discards edits after confirming; apply hands them to the tag editor', async ({ page }) => {
+    const { calls } = await openWorkspace(page)
+    await page.getByLabel('第 4 行歌詞').fill('故事的小黃花。')
+    await page.getByRole('button', { name: '取消' }).click()
+    await page.getByRole('button', { name: '繼續編輯' }).click()
+    await page.keyboard.press('Escape') // Esc 不會關掉工作區
+    await expect(page.getByRole('dialog', { name: '歌詞工作區：晴天' })).toBeVisible()
+    await page.getByRole('button', { name: '取消' }).click()
+    await page.getByRole('button', { name: '放棄修改' }).click()
+    await expect(page.getByRole('dialog', { name: '歌詞工作區：晴天' })).toBeHidden()
+    expect(await lyricRows(page)).toEqual(LRC.split('\n').slice(3, 6))
+
+    await page.getByRole('button', { name: '進階編輯' }).click()
+    await page.getByLabel('第 4 行歌詞').fill('故事的小黃花。')
+    await page.getByRole('button', { name: '套用歌詞' }).click()
+    await expect(lyricsField(page)).toHaveValue(/\[00:01\.00\]故事的小黃花。/)
+    await page.getByRole('button', { name: '保存變更' }).click()
+    await expect.poll(() => calls.saves.length).toBe(1)
+    expect((calls.saves[0].tags as Record<string, string>[])[0].lyrics).toContain('[00:01.00]故事的小黃花。')
+})
+
+test('ctrl + wheel zooms the timeline instead of the page', async ({ page }) => {
+    await openWorkspace(page)
+    const zoom = page.getByLabel('縮放')
+    const before = Number(await zoom.inputValue())
+    const lane = (await page.getByRole('group', { name: '時間軸' }).boundingBox())!
+    await page.mouse.move(lane.x + 200, lane.y + 60)
+    await page.keyboard.down('Control')
+    await page.mouse.wheel(0, -300)
+    await page.keyboard.up('Control')
+    await expect.poll(async () => Number(await zoom.inputValue())).toBeGreaterThan(before)
 })

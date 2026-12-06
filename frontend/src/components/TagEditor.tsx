@@ -3,7 +3,7 @@ import type { Dispatch, SetStateAction } from 'react'
 import ArtistTagInput from '@/components/ArtistTagInput';
 import { useAutoSort } from '@/lib/useAutoSort';
 import MoveConfirmDialog from '@/components/MoveConfirmDialog';
-import LrcEditor from '@/components/LrcEditor';
+import LyricsWorkspace from '@/components/lyrics/LyricsWorkspace';
 import { cleanLyricsWithAI, useIntegrationAvailable } from '@/lib/integrations';
 import { cancelPendingMove, fetchPendingMoves, previewMove, type MoveChoice, type MovePreview, type PendingMove } from '@/lib/songTags';
 import {
@@ -88,8 +88,8 @@ export default function TagEditor({ song, onClose, onSave }: TagEditorProps) {
   const [moveRequest, setMoveRequest] = useState<{ song: Song; preview: MovePreview & { proposal: NonNullable<MovePreview['proposal']> } } | null>(null);
   const [pendingMove, setPendingMove] = useState<PendingMove | null>(null);
   const [lyricsError, setLyricsError] = useState<string | null>(null);
-  // 歌詞進階模式：播放音檔、逐行對照、批次位移時間；和一般 textarea 編輯同一份字串
-  const [advancedLyrics, setAdvancedLyrics] = useState(false);
+  // 全螢幕歌詞工作區（音波時間軸、打點、批次位移）；只在大螢幕提供
+  const [lyricsWorkspaceOpen, setLyricsWorkspaceOpen] = useState(false);
   // 未啟用 AI 歌詞整合或未設定金鑰時不顯示整理按鈕
   const aiLyricsAvailable = useIntegrationAvailable('ai_lyrics');
   const titleId = useId();
@@ -115,7 +115,7 @@ export default function TagEditor({ song, onClose, onSave }: TagEditorProps) {
   useEffect(() => {
     if (song) {
       setSaveError(null);
-      setAdvancedLyrics(false);
+      setLyricsWorkspaceOpen(false);
       setEditedSong({
         ...song,
         AlbumArtist: song.AlbumArtist || '',
@@ -709,17 +709,17 @@ export default function TagEditor({ song, onClose, onSave }: TagEditorProps) {
           <div className="bg-white rounded-lg border p-4 space-y-3">
             <div>
               <div className="flex items-center justify-between mb-1">
-                <label className="text-gray-500" htmlFor={advancedLyrics ? undefined : `${fid}-lyrics`}>歌詞 (Lyrics)</label>
+                <label className="text-gray-500" htmlFor={`${fid}-lyrics`}>歌詞 (Lyrics)</label>
                 <div className="flex items-center gap-1">
+                {/* 時間軸操作需要大螢幕與鍵盤：手機、平板直放不提供 */}
                 <Button
                   variant="clear"
                   size="sm"
-                  onClick={() => setAdvancedLyrics(v => !v)}
-                  aria-pressed={advancedLyrics}
-                  className="text-xs rounded-full"
+                  onClick={() => setLyricsWorkspaceOpen(true)}
+                  className="hidden lg:inline-flex text-xs rounded-full"
                 >
                   <ListMusic className="size-4" />
-                  {advancedLyrics ? '一般編輯' : '進階編輯'}
+                  進階編輯
                 </Button>
                 {aiLyricsAvailable && (
                   <Button
@@ -737,15 +737,16 @@ export default function TagEditor({ song, onClose, onSave }: TagEditorProps) {
                 </div>
               </div>
               {lyricsError && <p role="alert" className="text-sm text-red-600 mt-1">{lyricsError}</p>}
-              {advancedLyrics ? (
-                <div className="mt-2">
-                  <LrcEditor
-                    value={editedSong.Lyrics || ''}
-                    onChange={(value) => handleInputChange('Lyrics', value)}
-                    audioSrc={`/api/audios/stream?path=${encodeURIComponent(song.FilePath)}`}
-                  />
-                </div>
-              ) : (
+              {lyricsWorkspaceOpen && (
+                <LyricsWorkspace
+                  path={song.FilePath}
+                  title={editedSong.Title}
+                  artist={editedSong.Artist}
+                  initialLyrics={editedSong.Lyrics || ''}
+                  onApply={(value) => handleInputChange('Lyrics', value)}
+                  onClose={() => setLyricsWorkspaceOpen(false)}
+                />
+              )}
               <textarea
                 id={`${fid}-lyrics`}
                 value={editedSong.Lyrics || ''}
@@ -754,7 +755,6 @@ export default function TagEditor({ song, onClose, onSave }: TagEditorProps) {
                 rows={12}
                 className="w-full px-3 py-2 mt-2 border border-gray-300 rounded-md focus:outline-none focus:ring-2 focus:ring-blue-500 resize-vertical"
               />
-              )}
             </div>
           </div>
         </div>

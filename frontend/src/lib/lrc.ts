@@ -75,33 +75,39 @@ export function activeLineAt(parsed: ParsedLrc, positionMs: number): number | nu
     return best?.index ?? null
 }
 
-function shiftTags(segment: string, pattern: RegExp, deltaMs: number, wrap: (s: string) => string) {
-    return segment.replace(pattern, (_m, min: string, sec: string, sep: string | undefined, frac: string | undefined) =>
-        wrap(formatTime(toMs(min, sec, frac) + deltaMs, frac?.length ?? 0, sep ?? '.')))
-}
+/** 時間戳的識別字：原文行號＋該行第幾個 */
+export const cueKey = (line: number, slot: number) => `${line}:${slot}`
 
 /**
- * 把指定行（原文行號）的所有時間碼前後移動 deltaMs。
+ * 把指定的時間戳（cueKey）前後移動 deltaMs；同一句重複的副歌可以只移其中一次。
+ * 只有一個時間戳的行，逐字時間碼 <mm:ss.xx> 會跟著移，免得和行時間對不上。
  * 任何一個時間會變成負數時整批不套用，回傳 null。
  */
-export function shiftLines(text: string, indexes: Iterable<number>, deltaMs: number): string | null {
-    const targets = new Set(indexes)
-    const parsed = parseLrc(text)
-    const selected = parsed.lines.filter(l => targets.has(l.index))
-    if (selected.some(l => l.times.some(t => t + deltaMs < 0))) return null
-    const wordTimes = selected.flatMap(l => [...l.text.matchAll(WORD_TAG)].map(m => toMs(m[1], m[2], m[4])))
-    if (wordTimes.some(t => t + deltaMs < 0)) return null
-
+export function shiftCues(text: string, keys: Iterable<string>, deltaMs: number): string | null {
+    const targets = new Set(keys)
     const rows = splitLines(text)
-    for (const { index } of selected) {
-        const raw = rows[index]
+    const updates = new Map<number, string>()
+    for (const line of parseLrc(text).lines) {
+        const slots = line.times.map((_, slot) => targets.has(cueKey(line.index, slot)))
+        if (!slots.some(Boolean)) continue
+        if (line.times.some((t, slot) => slots[slot] && t + deltaMs < 0)) return null
+        const moveWords = line.times.length === 1
+        if (moveWords && [...line.text.matchAll(WORD_TAG)].some(m => toMs(m[1], m[2], m[4]) + deltaMs < 0)) return null
+
+        const raw = rows[line.index]
         const lead = raw.length - raw.trimStart().length
         const body = raw.slice(lead)
         const prefix = body.match(LINE_TIMES)![0]
-        rows[index] = raw.slice(0, lead)
-            + shiftTags(prefix, TIME_TAG, deltaMs, s => `[${s}]`)
-            + shiftTags(body.slice(prefix.length), WORD_TAG, deltaMs, s => `<${s}>`)
+        let slot = 0
+        const times = prefix.replace(TIME_TAG, (tag, min: string, sec: string, sep: string | undefined, frac: string | undefined) =>
+            slots[slot++] ? `[${formatTime(toMs(min, sec, frac) + deltaMs, frac?.length ?? 0, sep ?? '.')}]` : tag)
+        const words = moveWords
+            ? body.slice(prefix.length).replace(WORD_TAG, (_m, min: string, sec: string, sep: string | undefined, frac: string | undefined) =>
+                `<${formatTime(toMs(min, sec, frac) + deltaMs, frac?.length ?? 0, sep ?? '.')}>`)
+            : body.slice(prefix.length)
+        updates.set(line.index, raw.slice(0, lead) + times + words)
     }
+    for (const [index, row] of updates) rows[index] = row
     return rows.join(newlineOf(text))
 }
 

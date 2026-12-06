@@ -3,7 +3,7 @@ from fastapi.responses import FileResponse
 from pydantic import BaseModel
 from app.schemas.audios import AudioTagsRequest, AudioTagsResponse, AudioUpdateRequest, AudioUpdateResponse, MovePreviewRequest
 from app.dependencies.path_rules import propose_path
-from app.services import pending_moves
+from app.services import pending_moves, audio_preview
 from app.dependencies.mp3tag_reader import read_audio_tags
 from app.dependencies.mp3tag_writer import write_tags
 from app.dependencies.redis_cache import redis_cache
@@ -15,6 +15,7 @@ from app.router.config import get_config
 from app.services.shared_state import RedisDoc
 import os
 import asyncio
+import subprocess
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any, Dict, List, Optional
 import math
@@ -570,23 +571,38 @@ async def get_audios(
     except Exception as e:
         raise HTTPException(status_code=500, detail=f"獲取音訊檔案時發生錯誤: {str(e)}")
 
-# 不靠系統的 mimetypes：Linux 容器裡沒有 .flac 的對應，會被誤判成非音訊
-_STREAM_MIME_TYPES = {
-    '.flac': 'audio/flac', '.mp3': 'audio/mpeg', '.wav': 'audio/wav', '.m4a': 'audio/mp4',
-    '.aac': 'audio/aac', '.ogg': 'audio/ogg', '.wma': 'audio/x-ms-wma',
-}
+class PreviewRequest(BaseModel):
+    path: str
 
-@router.get("/stream")
-async def stream_audio(path: str = Query(..., description="音訊檔案完整路徑")):
-    """串流音檔給前端播放器（FileResponse 支援 Range，可自由拖曳進度）"""
+
+_PREVIEW_EXTENSIONS = {'.flac', '.mp3', '.wav', '.m4a', '.aac', '.ogg', '.wma'}
+
+
+@router.post("/preview")
+async def create_audio_preview(request: PreviewRequest):
+    """歌詞工作區用：產生（或取用快取的）128k MP3 預覽與音波峰值"""
+    path = request.path
     if not Path(path).resolve().is_relative_to(MUSIC_ROOT.resolve()):
         raise HTTPException(status_code=400, detail="音檔必須位於音樂資料夾內")
     if not os.path.isfile(path):
         raise HTTPException(status_code=404, detail="檔案不存在")
-    mime_type = _STREAM_MIME_TYPES.get(os.path.splitext(path)[1].lower())
-    if not mime_type:
+    if os.path.splitext(path)[1].lower() not in _PREVIEW_EXTENSIONS:
         raise HTTPException(status_code=400, detail="檔案不是音訊格式")
-    return FileResponse(path=path, media_type=mime_type)
+    try:
+        preview = await asyncio.get_event_loop().run_in_executor(None, audio_preview.ensure_preview, path)
+    except subprocess.CalledProcessError as e:
+        raise HTTPException(status_code=500, detail=f"轉檔失敗：{e.stderr.decode(errors='replace')[-300:]}")
+    return {**preview, "audio_url": f"/api/audios/preview/{preview['key']}.mp3"}
+
+
+@router.get("/preview/{key}.mp3")
+async def get_audio_preview(key: str):
+    """預覽音檔（FileResponse 支援 Range，可自由拖曳進度）"""
+    path = audio_preview.cached_audio(key)
+    if not path:
+        raise HTTPException(status_code=404, detail="預覽不存在，請重新開啟")
+    return FileResponse(path=path, media_type="audio/mpeg")
+
 
 @router.get("/debug-tags")
 async def debug_audio_tags(file_path: str = Query(..., description="音訊檔案完整路徑")):
