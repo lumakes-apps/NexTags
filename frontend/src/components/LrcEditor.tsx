@@ -121,8 +121,6 @@ export default function LrcEditor({ value, onChange, audioSrc }: LrcEditorProps)
                 onTimeUpdate={e => { if (!playing) setPositionMs(e.currentTarget.currentTime * 1000) }}
             />
             <div className="flex items-center gap-2">
-                <Button variant="outline" size="sm" onClick={() => seekTo(positionMs - 5000)} aria-label="倒退 5 秒">−5s</Button>
-                <Button variant="outline" size="sm" onClick={() => seekTo(positionMs + 5000)} aria-label="快轉 5 秒">+5s</Button>
                 <label className="ml-auto text-sm text-gray-500" htmlFor={`${id}-speed`}>速度</label>
                 <NativeSelect
                     id={`${id}-speed`}
