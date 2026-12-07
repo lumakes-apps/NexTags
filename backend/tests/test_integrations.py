@@ -108,17 +108,22 @@ class EventDispatchTests(DatabaseTestCase):
         with patch("app.integrations.navidrome_integration.request_navidrome_refresh") as hook:
             for event in REFRESH_EVENTS:
                 integrations.emit_event(event, {"x": 1})
-            integrations.emit_event("tags_saved", {"file_path": "/Music/a.flac"})
             self.assertEqual(sorted(call.args[0] for call in hook.call_args_list), sorted(REFRESH_EVENTS))
 
             hook.reset_mock()
             integrations.navidrome.save(settings={"refresh_hook": False})
-            integrations.emit_event("audio_cover_update", {})
+            integrations.emit_event("tags_saved", {"file_path": "/Music/B 人聲/a.flac"})
             hook.assert_not_called()
 
             integrations.navidrome.save(enabled=False, settings={"refresh_hook": True})
-            integrations.emit_event("audio_cover_update", {})
+            integrations.emit_event("tags_saved", {"file_path": "/Music/B 人聲/a.flac"})
             hook.assert_not_called()
+
+    def test_tag_save_notifies_without_enabling_favorites_sync(self):
+        with patch("app.integrations.navidrome_integration.request_navidrome_refresh") as hook:
+            payload = {"file_path": "/Music/B 人聲/artist/album/song.flac"}
+            integrations.emit_event("tags_saved", payload)
+            hook.assert_called_once_with("tags_saved", payload)
 
     def test_wait_for_scan_follows_settings(self):
         self.assertTrue(integrations.navidrome.wait_for_scan())
