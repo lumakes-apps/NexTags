@@ -10,15 +10,15 @@ from typing import Any, Dict, Iterable, List, Optional, Set
 import httpx
 
 from app.dependencies.logger import logger
-from app.dependencies.navidrome_hook import request_navidrome_refresh
+from app.dependencies.navidrome_hook import STATUS_FILE, request_navidrome_refresh
 from app.integrations.base import Field, Integration
 
 # 這些事件會觸發主機上的 refresh hook（沿用原本的原因名稱，hook 紀錄可延續）
 REFRESH_EVENTS = {
+    'tags_saved',
     'audio_cover_update', 'music_import_confirm_move', 'playlist_generate_m3u',
     'playlist_batch_generate_m3u', 'pending_move', 'pending_moves_done',
 }
-STATUS_FILE = os.getenv('NAVIDROME_HOOK_STATUS_FILE', '/app/data/navidrome_status/status.json')
 MUSIC_ROOT = '/Music'
 
 FAV_SNAPSHOT = 'favsync:snapshot'      # 上次同步後雙方一致的最愛路徑
@@ -138,7 +138,7 @@ class NavidromeIntegration(Integration):
         super().__init__(
             key='navidrome',
             name='Navidrome',
-            description='匯入、封面、播放清單與檔案移動後通知 Navidrome 重新掃描；檔案移動等掃描完成再進行以保留播放紀錄；可與 Navidrome 同步最愛。',
+            description='儲存標籤或封面後通知 Navidrome 定向掃描；匯入、播放清單與檔案移動後也會同步，移動前等待掃描以保留播放紀錄；可與 Navidrome 同步最愛。',
             enabled_by_default=True,  # 維持既有部署的行為
             fields=[
                 Field('base_url', 'Navidrome 網址', 'url', '', '例如 http://navidrome:4533', group='連線'),
